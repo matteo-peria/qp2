@@ -8,6 +8,7 @@ program test_diis_history
   call test_reset_and_skipped_insertion()
   call test_gram_and_extrapolation()
   call test_ill_conditioned_rejection()
+  call test_filtered_proposal()
 
   print *, 'PASS: diis_history regression tests'
 
@@ -211,5 +212,35 @@ contains
                       'singular DIIS system must be rejected' )
 
   end subroutine test_ill_conditioned_rejection
+
+  subroutine test_filtered_proposal()
+    type(diis_history) :: history
+    double precision :: f(2,2), e(2,2), proposal(2,2)
+    integer :: info, discarded, j
+    logical :: inserted
+
+    do j=0,1
+      call diis_initialize(history,2,3,info)
+      f=-1.d0
+      e=0.d0
+      call diis_propose(history,f,e,proposal,inserted,discarded,info)
+      f=2.d0
+      e(1,1)=1.d0
+      call diis_propose(history,f,e,proposal,inserted,discarded,info)
+      f=4.d0
+      e(1,1)=0.d0
+      e(2,2)=1.d0
+      call diis_propose(history,f,e,proposal,inserted,discarded,info)
+      f=8.d0
+      e(1,2)=j*3.d-8
+      call diis_propose(history,f,e,proposal,inserted,discarded,info)
+      call assert_true(info==diis_success .and. inserted .and. discarded==1, 'filter redundant direction')
+      call assert_true(diis_count(history)==3, 'filter preserves history')
+      call assert_close(maxval(abs(proposal-4.d0)),0.d0,1.d-9,'filtered mixture after wraparound')
+      call diis_propose(history,f,e,proposal,inserted,discarded,info)
+      call assert_true(info==diis_success .and. .not.inserted, 'skip an exact pair')
+      call assert_true(all(proposal==f) .and. diis_count(history)==3, 'skip preserves physical Fock and history')
+    enddo
+  end subroutine test_filtered_proposal
 
 end program test_diis_history
