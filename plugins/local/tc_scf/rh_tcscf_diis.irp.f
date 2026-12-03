@@ -7,19 +7,18 @@ subroutine rh_tcscf_diis()
   implicit none
 
   type(diis_history)          :: history
-  integer                        :: info, inserted_slot, it
+  integer                        :: info, discarded, it
   integer                        :: history_count
   integer, parameter             :: max_level_shift_tries = 5
   integer                        :: n_retry
-  logical                        :: converged
+  logical                        :: converged, inserted, rolled_back, previous_rollback
   double precision               :: etc_tot, etc_1e, etc_2e, etc_3e
   double precision               :: e_save, e_delta
   double precision               :: level_shift_save, rate_th
   double precision               :: t0, t1
   double precision               :: er_DIIS, er_delta, er_save
   double precision               :: trial_residual
-  double precision               :: rcond
-  double precision, allocatable  :: coefficients(:)
+  double precision               :: previous_shift
   double precision, allocatable  :: fock_before_diis(:,:)
   double precision, allocatable  :: fock_extrapolated(:,:)
   double precision, allocatable  :: mo_r_coef_save(:,:)
@@ -34,6 +33,8 @@ subroutine rh_tcscf_diis()
 
   it      = 0
   e_save  = 0.d0
+  previous_rollback = .false.
+  previous_shift = 0.d0
   rate_th = 0.1d0
 
   allocate(mo_r_coef_save(ao_num,mo_num))
@@ -110,31 +111,17 @@ subroutine rh_tcscf_diis()
     mo_l_coef_save(1:ao_num,1:mo_num) = mo_l_coef(1:ao_num,1:mo_num)
     mo_r_coef_save(1:ao_num,1:mo_num) = mo_r_coef(1:ao_num,1:mo_num)
     level_shift_save = level_shift_TCSCF
-    inserted_slot = 0
-    rcond = 0.d0
-
-    if(dabs(e_delta) > 1.d-12) then
-      call diis_push( history, Fock_matrix_tc_ao_tot, FQS_SQF_ao, &
-                         inserted_slot, info )
-      if(info /= diis_success) then
-        stop 'TC-SCF DIIS history insertion failed'
-      endif
-
-      call diis_extrapolate( history, fock_extrapolated, &
-                                coefficients, rcond, info )
-      if(info == diis_success) then
-        Fock_matrix_tc_ao_tot(:,:) = fock_extrapolated(:,:)
-        call ao_to_mo_bi_ortho( Fock_matrix_tc_ao_tot, &
-                                size(Fock_matrix_tc_ao_tot, 1), &
-                                Fock_matrix_tc_mo_tot, &
-                                size(Fock_matrix_tc_mo_tot, 1) )
-        TOUCH Fock_matrix_tc_mo_tot fock_matrix_tc_diag_mo_tot
-      else
-        ! A rejected solve keeps the unextrapolated Fock and starts fresh.
-        call diis_reset(history)
-        print *, ' TC-DIIS history reset after rejected solve, info = ', info
-        print *, ' TC-DIIS reciprocal condition estimate = ', rcond
-      endif
+    rolled_back = .false.
+    call diis_propose(history, fock_before_diis, FQS_SQF_ao, fock_extrapolated, inserted, discarded, info)
+    if(info /= diis_success) then
+      call diis_reset(history)
+      print *, ' TC-DIIS history reset after rejected solve, info = ', info
+    else if(inserted) then
+      if(discarded > 0) print *, ' TC-DIIS filtered directions: ', discarded
+      Fock_matrix_tc_ao_tot(:,:) = fock_extrapolated(:,:)
+      call ao_to_mo_bi_ortho( Fock_matrix_tc_ao_tot, size(Fock_matrix_tc_ao_tot,1), &
+                              Fock_matrix_tc_mo_tot, size(Fock_matrix_tc_mo_tot,1) )
+      TOUCH Fock_matrix_tc_mo_tot fock_matrix_tc_diag_mo_tot
     endif
 
     mo_l_coef(1:ao_num,1:mo_num) = &
@@ -143,9 +130,9 @@ subroutine rh_tcscf_diis()
       fock_tc_reigvec_ao_balanced(1:ao_num,1:mo_num)
     TOUCH mo_l_coef mo_r_coef
 
-    er_delta = maxval(abs(FQS_SQF_mo)) - er_save
+    call tc_ao_residual_norm(x_left, x_right, trial_residual)
 
-    if((er_delta > rate_th * er_save) .and. (it > 1)) then
+    if((trial_residual - ao_residual > rate_th * ao_residual) .and. (it > 1)) then
       Fock_matrix_tc_ao_tot(1:ao_num,1:ao_num) = &
         fock_before_diis(1:ao_num,1:ao_num)
       call ao_to_mo_bi_ortho( Fock_matrix_tc_ao_tot, &
@@ -159,13 +146,13 @@ subroutine rh_tcscf_diis()
       mo_r_coef(1:ao_num,1:mo_num) = &
         fock_tc_reigvec_ao_balanced(1:ao_num,1:mo_num)
       TOUCH mo_l_coef mo_r_coef
+      call tc_ao_residual_norm(x_left, x_right, trial_residual)
     endif
 
-    er_delta = maxval(abs(FQS_SQF_mo)) - er_save
     n_retry = 0
-    if((er_delta > rate_th * er_save) .and. (it > 1)) then
+    if((trial_residual - ao_residual > rate_th * ao_residual) .and. (it > 1)) then
       print *, ' big or bad step '
-      print *, er_delta, rate_th * er_save
+      print *, trial_residual - ao_residual, rate_th * ao_residual
 
       ! Discard entries belonging to the step that just failed, once.
       call diis_reset(history)
@@ -192,14 +179,15 @@ subroutine rh_tcscf_diis()
           fock_tc_reigvec_ao_balanced(1:ao_num,1:mo_num)
         TOUCH mo_l_coef mo_r_coef
 
-        trial_residual = maxval(abs(FQS_SQF_mo))
-        if(trial_residual < er_save) exit
+        call tc_ao_residual_norm(x_left, x_right, trial_residual)
+        if(trial_residual < ao_residual) exit
       enddo
 
-      if(.not. (trial_residual < er_save)) then
+      if(.not. (trial_residual < ao_residual)) then
         mo_l_coef(:,:) = mo_l_coef_save(:,:)
         mo_r_coef(:,:) = mo_r_coef_save(:,:)
         TOUCH mo_l_coef mo_r_coef
+        rolled_back = .true.
         print *, ' TC-SCF retries did not improve the residual; restored incoming orbitals'
       endif
     endif
@@ -269,6 +257,15 @@ subroutine rh_tcscf_diis()
       write(json_unit, json_false_fmtx) 'converged'
     endif
     call unlock_io
+    ! Allow one new attempt from empty history after restoring the incoming orbitals.
+    if(.not.converged .and. rolled_back .and. previous_rollback .and. history_count == 0 &
+        .and. level_shift_save == previous_shift .and. level_shift_TCSCF == level_shift_save) then
+      write(6,'(A,I4,A,ES14.6,A,ES14.6)') ' TC-SCF stagnated at update ', it, &
+        ' after consecutive rollbacks; AO residual ', ao_residual, ' tolerance ', sqrt(thresh_tcscf)
+      exit
+    endif
+    previous_rollback = rolled_back .and. history_count == 0
+    previous_shift = level_shift_save
     if(qp_stop()) exit
   enddo
 

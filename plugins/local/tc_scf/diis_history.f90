@@ -29,6 +29,7 @@ module diis_history_module
   public :: diis_build_gram
   public :: diis_solve_coefficients
   public :: diis_combine_matrix
+  public :: diis_propose
   public :: diis_extrapolate
 
   interface
@@ -365,5 +366,84 @@ contains
     call diis_combine_matrix(history, coefficients, matrix, info)
 
   end subroutine diis_extrapolate
+
+  subroutine diis_propose(history, matrix, error, proposal, inserted, discarded, info)
+
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    type(diis_history), intent(inout) :: history
+    double precision, intent(in) :: matrix(:,:), error(:,:)
+    double precision, intent(out) :: proposal(:,:)
+    logical, intent(out) :: inserted
+    integer, intent(out) :: discarded, info
+    double precision, parameter :: eigenvalue_cutoff = 1.d-14
+    double precision, allocatable :: gram(:,:), augmented(:,:), vectors(:,:), eigenvalues(:), work(:), rhs(:)
+    integer, allocatable :: slots(:), pivots(:)
+    integer :: i, slot, n, m, lapack_info
+    external :: dsyev
+
+    inserted = .false.
+    discarded = 0
+    info = diis_bad_shape
+    if(any(shape(proposal) /= shape(matrix)) .or. any(shape(error) /= shape(matrix))) return
+    if(any(shape(matrix) /= history%matrix_size)) return
+    proposal = matrix
+    info = diis_success
+    slots = diis_logical_slots(history)
+    do i = 1, size(slots)
+      slot = slots(i)
+      ! Equal residuals alone do not identify a repeated matrix/residual pair.
+      if(all(history%error(:,:,slot) == error) .and. all(history%matrix(:,:,slot) == matrix)) return
+    enddo
+    call diis_push(history, matrix, error, slot, info)
+    if(info /= diis_success) return
+    inserted = .true.
+
+    call diis_build_gram(history, gram, info)
+    if(info /= diis_success) return
+    n = diis_count(history)
+    m = n+1
+    allocate(augmented(m,m), vectors(m,m), eigenvalues(m), work(3*m), rhs(m), pivots(m))
+    augmented(1:n,1:n) = gram
+    augmented(m,1:n) = -1.d0
+    augmented(1:n,m) = -1.d0
+    augmented(m,m) = 0.d0
+    if(.not.all(ieee_is_finite(augmented))) then
+      info = diis_bad_state
+      return
+    endif
+    vectors = augmented
+    call dsyev('V','U',m,vectors,m,eigenvalues,work,size(work),lapack_info)
+    if(lapack_info /= 0) then
+      info = diis_lapack_failure
+      return
+    endif
+    if(.not.all(ieee_is_finite(eigenvalues))) then
+      info = diis_bad_state
+      return
+    endif
+
+    rhs = 0.d0
+    discarded = count(abs(eigenvalues) < eigenvalue_cutoff)
+    if(discarded == 0) then
+      rhs(m) = -1.d0
+      call dgesv(m,1,augmented,m,pivots,rhs,m,lapack_info)
+      if(lapack_info /= 0) then
+        info = diis_lapack_failure
+        return
+      endif
+    else
+      ! Filter combinations of weights in this fit only. The history stays intact.
+      ! With the constraint last, the projected right-hand side is -vectors(m,i).
+      do i = 1, m
+        if(abs(eigenvalues(i)) < eigenvalue_cutoff) cycle
+        rhs = rhs - vectors(:,i)*(vectors(m,i)/eigenvalues(i))
+      enddo
+    endif
+    if(.not.all(ieee_is_finite(rhs)) .or. abs(sum(rhs(1:n))-1.d0) > 1.d-8) then
+      info = diis_ill_conditioned
+      return
+    endif
+    call diis_combine_matrix(history, rhs(1:n), proposal, info)
+  end subroutine diis_propose
 
 end module diis_history_module
