@@ -4,7 +4,7 @@
   BEGIN_DOC
   ! Initial CPU and wall times when printing in the output files
   END_DOC
-  call cpu_time(output_wall_time_0)
+  call cpu_time(output_cpu_time_0)
   call wall_time(output_wall_time_0)
 END_PROVIDER
 
